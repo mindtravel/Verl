@@ -61,6 +61,14 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 
 
+def _qwen3vl_shape_debug(name: str, value) -> str:
+    if value is None:
+        return f"{name}=None"
+    if isinstance(value, torch.Tensor):
+        return f"{name}.shape={tuple(value.shape)} dim={value.dim()} dtype={value.dtype}"
+    return f"{name}.type={type(value).__name__}"
+
+
 @ray.remote
 class GlobalRequestLoadBalancer:
     """Global sticky-session + in-flight load balancer shared by all AgentLoopWorkers."""
@@ -794,6 +802,14 @@ class AgentLoopWorker:
         if image_grid_thw is not None:
             images_seqlens = torch.repeat_interleave(image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0])
             multi_modal_inputs["images_seqlens"] = images_seqlens
+        logger.warning(
+            "[QWEN3VL_SHAPE] agent_loop.multi_modal_inputs input_ids=%s keys=%s %s %s %s",
+            tuple(input_ids.shape),
+            sorted(multi_modal_inputs.keys()),
+            _qwen3vl_shape_debug("image_grid_thw", multi_modal_inputs.get("image_grid_thw")),
+            _qwen3vl_shape_debug("pixel_values", multi_modal_inputs.get("pixel_values")),
+            _qwen3vl_shape_debug("images_seqlens", multi_modal_inputs.get("images_seqlens")),
+        )
         return multi_modal_inputs
 
     def _compute_position_ids(self, input_ids, attention_mask, multi_modal_inputs) -> torch.Tensor:
@@ -825,6 +841,19 @@ class AgentLoopWorker:
         text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
         text_position_ids = text_position_ids.unsqueeze(0)
         position_ids = torch.cat((text_position_ids, vision_position_ids), dim=1)  # (1, 4, seq_length)
+        if position_ids.shape != (1, 4, input_ids.shape[-1]):
+            raise ValueError(
+                "Qwen3-VL position_ids source protocol must be [1, 4, seq]; "
+                f"got {tuple(position_ids.shape)} for input_ids {tuple(input_ids.shape)}."
+            )
+        logger.warning(
+            "[QWEN3VL_SHAPE] agent_loop.position_ids %s %s %s %s valid_tokens=%s",
+            _qwen3vl_shape_debug("input_ids", input_ids),
+            _qwen3vl_shape_debug("attention_mask", attention_mask),
+            _qwen3vl_shape_debug("vision_position_ids", vision_position_ids),
+            _qwen3vl_shape_debug("position_ids", position_ids),
+            int(valid_mask.sum().item()),
+        )
         return position_ids
 
     async def _compute_score(self, output, prompts, responses, attention_mask, input_ids, position_ids, kwargs):

@@ -30,6 +30,14 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _qwen3vl_shape_debug(name: str, value) -> str:
+    if value is None:
+        return f"{name}=None"
+    if isinstance(value, torch.Tensor):
+        return f"{name}.shape={tuple(value.shape)} dim={value.dim()} dtype={value.dtype}"
+    return f"{name}.type={type(value).__name__}"
+
+
 def get_rope_index(
     processor,
     input_ids: torch.Tensor,
@@ -238,6 +246,41 @@ class Qwen3VLCausalLMOutputForPPO(Qwen3VLCausalLMOutputWithPast):
     entropy: Optional[torch.FloatTensor] = None
 
 
+def normalize_qwen3_vl_position_ids(
+    position_ids: Optional[torch.Tensor],
+    *,
+    seq_len: int,
+) -> Optional[torch.Tensor]:
+    """Normalize the single verl Qwen3-VL path: [4, batch, seq] -> [3, batch, seq]."""
+    logger.warning(
+        "[QWEN3VL_SHAPE] qwen3.normalize.start seq_len=%s %s",
+        seq_len,
+        _qwen3vl_shape_debug("position_ids", position_ids),
+    )
+    if position_ids is None:
+        raise ValueError("Qwen3-VL position_ids is required for the VidEgoThink multimodal training path.")
+
+    if position_ids.ndim != 3 or position_ids.size(0) != 4 or position_ids.size(-1) != seq_len:
+        raise ValueError(
+            f"Qwen3-VL position_ids must be the single verl layout [4, batch, seq={seq_len}], "
+            f"got {tuple(position_ids.shape)}."
+        )
+
+    # verl stores generic VLM ids as [text, t, h, w]; HF Qwen3-VL expects [t, h, w].
+    position_ids = position_ids[1:]
+
+    if position_ids.ndim != 3 or position_ids.size(0) != 3 or position_ids.size(-1) != seq_len:
+        raise ValueError(
+            f"Qwen3-VL position_ids must be [3, batch, seq={seq_len}], got {tuple(position_ids.shape)}."
+        )
+    logger.warning(
+        "[QWEN3VL_SHAPE] qwen3.normalize.done seq_len=%s %s",
+        seq_len,
+        _qwen3vl_shape_debug("position_ids", position_ids),
+    )
+    return position_ids
+
+
 def qwen3_vl_base_forward(
     self: "Qwen3VLForConditionalGeneration",
     input_ids: torch.LongTensor,
@@ -252,6 +295,20 @@ def qwen3_vl_base_forward(
         self, input_ids, attention_mask, pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw
     )  # avoid lora module having multiple keyword arguments
     kwargs.update(input_kwargs)
+    logger.warning(
+        "[QWEN3VL_SHAPE] qwen3.forward.before_normalize %s %s %s %s %s %s",
+        _qwen3vl_shape_debug("input_ids", input_ids),
+        _qwen3vl_shape_debug("attention_mask", attention_mask),
+        _qwen3vl_shape_debug("position_ids", kwargs.get("position_ids")),
+        _qwen3vl_shape_debug("image_grid_thw", image_grid_thw),
+        _qwen3vl_shape_debug("pixel_values", pixel_values),
+        _qwen3vl_shape_debug("inputs_embeds", kwargs.get("inputs_embeds")),
+    )
+    kwargs["position_ids"] = normalize_qwen3_vl_position_ids(kwargs.get("position_ids"), seq_len=input_ids.shape[-1])
+    logger.warning(
+        "[QWEN3VL_SHAPE] qwen3.forward.after_normalize %s",
+        _qwen3vl_shape_debug("position_ids", kwargs.get("position_ids")),
+    )
     return self.language_model(
         input_ids=None,
         **kwargs,

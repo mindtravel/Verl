@@ -81,6 +81,37 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
+def _is_qwen3_vl_model(module: torch.nn.Module) -> bool:
+    module = getattr(module, "module", module)
+    config = getattr(module, "config", None)
+    return module.__class__.__name__.startswith("Qwen3VL") or getattr(config, "model_type", None) == "qwen3_vl"
+
+
+def _qwen3vl_shape_debug(name: str, value) -> str:
+    if value is None:
+        return f"{name}=None"
+    if isinstance(value, torch.Tensor):
+        parts = [f"{name}.shape={tuple(value.shape)}", f"dim={value.dim()}", f"dtype={value.dtype}"]
+        if getattr(value, "is_nested", False):
+            parts.append("nested=True")
+            try:
+                parts.append(f"values_shape={tuple(value.values().shape)}")
+            except Exception as exc:
+                parts.append(f"values_error={type(exc).__name__}")
+            try:
+                parts.append(f"offsets={value.offsets().detach().cpu().tolist()}")
+            except Exception as exc:
+                parts.append(f"offsets_error={type(exc).__name__}")
+            try:
+                unbound = value.unbind()
+                if unbound:
+                    parts.append(f"first_unbind_shape={tuple(unbound[0].shape)}")
+            except Exception as exc:
+                parts.append(f"unbind_error={type(exc).__name__}")
+        return " ".join(parts)
+    return f"{name}.type={type(value).__name__}"
+
+
 class FSDPEngine(BaseEngine):
     """
     Concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP).
@@ -874,6 +905,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
+        # Baseline stability: Qwen3-VL/other VLM channel-style position ids are corrupted by the
+        # current jagged values() path. Keep LMHead forward padded until rmpad has an explicit VLM flatten protocol.
+        use_remove_padding = False
         temperature = micro_batch["temperature"]
         temperature_item = temperature
         if use_fused_kernels:
@@ -885,6 +919,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
         multi_modal_inputs = extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", []))
         input_ids = micro_batch["input_ids"]
         position_ids = micro_batch["position_ids"]
+        logger.warning(
+            "[QWEN3VL_SHAPE] fsdp.prepare_model_inputs.start use_remove_padding=%s pad_mode=%s %s %s mm_keys=%s %s %s",
+            use_remove_padding,
+            pad_mode,
+            _qwen3vl_shape_debug("input_ids", input_ids),
+            _qwen3vl_shape_debug("position_ids", position_ids),
+            sorted(multi_modal_inputs.keys()),
+            _qwen3vl_shape_debug("mm.image_grid_thw", multi_modal_inputs.get("image_grid_thw")),
+            _qwen3vl_shape_debug("mm.pixel_values", multi_modal_inputs.get("pixel_values")),
+        )
 
         if not isinstance(temperature, torch.Tensor):
             temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
@@ -977,9 +1021,35 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 )
 
                 if position_ids.dim() == 3:
-                    position_ids = torch.nested.to_padded_tensor(
-                        position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
-                    ).transpose(0, 1)  # (4, batch_size, max_seq_len)
+                    max_seq_len_int = int(max_seq_len.item() if isinstance(max_seq_len, torch.Tensor) else max_seq_len)
+                    padded_position_ids = []
+                    for pos, seq_len in zip(position_ids.unbind(), seq_len_effective, strict=True):
+                        seq_len_int = int(seq_len.item())
+                        logger.warning(
+                            "[QWEN3VL_SHAPE] fsdp.position_sample before sample_shape=%s seq_len=%s",
+                            tuple(pos.shape),
+                            seq_len_int,
+                        )
+                        if pos.dim() != 2 or pos.size(-1) != 4:
+                            raise ValueError(
+                                "VLM position_ids must use the single TensorDict layout [batch, seq, 4]; "
+                                f"got per-sample shape {tuple(pos.shape)}."
+                            )
+                        if pos.size(0) != seq_len_int:
+                            raise ValueError(
+                                f"VLM position_ids seq length mismatch: position_ids seq={pos.size(0)}, "
+                                f"input_ids seq={seq_len_int}."
+                            )
+                        pos = pos.transpose(0, 1)  # [seq, 4] -> [4, seq]
+                        logger.warning(
+                            "[QWEN3VL_SHAPE] fsdp.position_sample normalized sample_shape=%s max_seq_len=%s",
+                            tuple(pos.shape),
+                            max_seq_len_int,
+                        )
+                        padded = pos.new_zeros((pos.size(0), max_seq_len_int))
+                        padded[:, : pos.size(-1)] = pos
+                        padded_position_ids.append(padded)
+                    position_ids = torch.stack(padded_position_ids, dim=1)  # (num_pos_channels, batch_size, max_seq_len)
                 else:
                     position_ids = torch.nested.to_padded_tensor(
                         position_ids, padding=0, output_size=(batch_size, max_seq_len)
@@ -996,6 +1066,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     "attention_mask": attention_mask,
                     "position_ids": position_ids,
                 }
+                logger.warning(
+                    "[QWEN3VL_SHAPE] fsdp.prepare_model_inputs.padded %s %s %s seq_len_effective=%s max_seq_len=%s",
+                    _qwen3vl_shape_debug("input_ids", input_ids),
+                    _qwen3vl_shape_debug("attention_mask", attention_mask),
+                    _qwen3vl_shape_debug("position_ids", position_ids),
+                    seq_len_effective.detach().cpu().tolist(),
+                    int(max_seq_len.item() if isinstance(max_seq_len, torch.Tensor) else max_seq_len),
+                )
 
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
@@ -1007,6 +1085,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
+        logger.warning(
+            "[QWEN3VL_SHAPE] fsdp.prepare_model_inputs.final %s %s %s %s %s",
+            _qwen3vl_shape_debug("input_ids", model_inputs.get("input_ids")),
+            _qwen3vl_shape_debug("attention_mask", model_inputs.get("attention_mask")),
+            _qwen3vl_shape_debug("position_ids", model_inputs.get("position_ids")),
+            _qwen3vl_shape_debug("image_grid_thw", model_inputs.get("image_grid_thw")),
+            _qwen3vl_shape_debug("pixel_values", model_inputs.get("pixel_values")),
+        )
 
         return model_inputs, output_args
 
@@ -1016,6 +1102,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        use_remove_padding = False
 
         model_output = {}
 
